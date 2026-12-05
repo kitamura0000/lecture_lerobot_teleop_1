@@ -62,21 +62,38 @@ find-cameras = "lerobot-find-cameras"  # list connected cameras and save a sampl
 set-port = "python scripts/so101.py find-port"       # usage: pixi run set-port leader | follower
 arms = "python scripts/so101.py show"                # show registered arms
 check = "python scripts/so101.py check"              # usage: pixi run check leader | follower
-set-camera = "python scripts/so101.py set-camera"    # usage: pixi run set-camera front --index 0
+set-camera = "python scripts/so101.py set-camera"    # usage: pixi run set-camera cam1 --follower follower_left --index 1
+#            ... --follower shared  registers a camera both arms use (e.g. one overhead view)
+# Serve the shared camera(s) over ZMQ so both arms can read one device at the same time.
+# Leave it running in its own terminal, then add --shared-server to record/eval.
+camera-server = "python scripts/camera_server.py"    # usage: pixi run camera-server [--port 5555]
 setup-motors = "python scripts/so101.py setup-motors"  # usage: pixi run setup-motors leader | follower
 calibrate = "python scripts/so101.py calibrate"      # usage: pixi run calibrate leader | follower
 teleop = "python scripts/so101.py teleop"            # uses both saved arms; no args needed
 
 # --- Imitation-learning pipeline (record -> train -> eval) -------------------
 hf-login = "hf auth login"                           # log in before pushing datasets/policies
-record = "python scripts/so101.py record"            # usage: pixi run record --task "..." --repo-id name
-replay = "python scripts/so101.py replay"            # usage: pixi run replay --repo-id name --episode 0
+record = "python scripts/so101.py record"            # usage: pixi run record --task "..." --repo-id name --follower follower_left
+replay = "python scripts/so101.py replay"            # usage: pixi run replay --repo-id name --episode 0 --follower follower_left
 viz = "python scripts/so101.py viz"                  # usage: pixi run viz --repo-id name --episode 0
 drop = "python scripts/so101.py drop"                # usage: pixi run drop --repo-id name --episodes 0,2
 upload = "python scripts/so101.py upload"            # usage: pixi run upload --repo-id name  (existing local dataset)
 train = "python scripts/so101.py train"              # usage: pixi run train --repo-id name [--policy act]
-eval = "python scripts/so101.py eval"                # usage: pixi run eval --policy <ckpt> --task "..." --repo-id eval_name
+# A single-arm policy (MolmoAct2) drives one arm, so --follower is required when both are
+# registered. Run it once per arm; add --shared-server to run both at the same time.
+eval = "python scripts/so101.py eval"                # usage: pixi run eval --policy <ckpt> --task "..." --repo-id eval_name --follower follower_left
 policy-test = "python scripts/so101.py policy-test"  # offline inference smoke test (no robot needed)
 
 # Low-level fallback if you prefer raw lerobot port detection:
 find-port = "lerobot-find-port"
+
+# --- Optional environment: MolmoAct2 (VLA) ---------------------------------
+# Adds the `molmoact2` extra (transformers + peft + scipy) in a separate env so
+# the default hands-on env and its lock stay untouched. Needs an NVIDIA GPU to
+# actually run the model. Use it with:  pixi run -e molmoact2 <task> ...
+# See docs/molmoact2_dual_so101_ja.md.
+[feature.molmoact2.pypi-dependencies]
+lerobot = { version = "==0.7.0", extras = ["molmoact2"] }
+
+[environments]
+molmoact2 = ["molmoact2"]

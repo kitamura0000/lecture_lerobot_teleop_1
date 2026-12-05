@@ -78,6 +78,19 @@ ROLE_META: dict[str, dict[str, str]] = {
     },
 }
 
+# The two followers a single-arm policy can be pointed at, and the leader driving each.
+FOLLOWERS = ("follower_left", "follower_right")
+LEADER_OF = {"follower_left": "leader_left", "follower_right": "leader_right"}
+
+# Cameras that belong to no single arm — typically one overhead view both arms look at.
+# They are stored outside the arm entries so either arm can pick them up.
+SHARED_CAMERAS_KEY = "shared_cameras"
+
+# Where `scripts/camera_server.py` publishes the shared cameras. A USB camera can only be
+# opened by one process, so two simultaneous rollouts have to read it through the server.
+DEFAULT_SERVER_PORT = 5555
+DEFAULT_SERVER_ADDR = f"127.0.0.1:{DEFAULT_SERVER_PORT}"
+
 app = typer.Typer(add_completion=False, help="Register SO-101 arms by role and drive them without typing ports.")
 
 
@@ -104,26 +117,140 @@ def _require(cfg: dict, role: str) -> dict:
 
 
 def _cameras_arg(cams: dict) -> str:
-    """Render a saved cameras dict into lerobot's draccus CLI form."""
+    """Render a saved cameras dict into lerobot's draccus CLI form.
+
+    Sorted by name so the flag does not depend on the order the cameras were registered in,
+    and so both arms of a pair end up with the same layout.
+    """
     parts = []
-    for name, c in cams.items():
-        fourcc = f", fourcc: {c['fourcc']}" if c.get("fourcc") else ""
-        parts.append(
-            f"{name}: {{type: {c['type']}, index_or_path: {c['index_or_path']}, "
-            f"width: {c['width']}, height: {c['height']}, fps: {c['fps']}{fourcc}}}"
-        )
+    for name, c in sorted(cams.items()):
+        if c["type"] == "zmq":
+            # Served by scripts/camera_server.py; the device is opened there, not here.
+            body = (
+                f"type: zmq, server_address: {c['server_address']}, port: {c['port']}, "
+                f"camera_name: {c['camera_name']}, width: {c['width']}, height: {c['height']}, "
+                f"fps: {c['fps']}"
+            )
+        elif c["type"] == "opencv":
+            fourcc = f", fourcc: {c['fourcc']}" if c.get("fourcc") else ""
+            body = (
+                f"type: opencv, index_or_path: {c['index_or_path']}, "
+                f"width: {c['width']}, height: {c['height']}, fps: {c['fps']}{fourcc}"
+            )
+        else:
+            raise typer.BadParameter(
+                f"camera '{name}' has unsupported type '{c['type']}' (expected 'opencv' or 'zmq')."
+            )
+        parts.append(f"{name}: {{{body}}}")
     return "{ " + ", ".join(parts) + "}"
+
+
+def _as_zmq(cams: dict, addr: str, port: int) -> dict:
+    """Re-point cameras at the ZMQ server that already holds the device open."""
+    return {
+        name: {
+            "type": "zmq",
+            "server_address": addr,
+            "port": port,
+            "camera_name": name,  # camera_server.py publishes each shared camera under its own name
+            "width": c["width"],
+            "height": c["height"],
+            "fps": c["fps"],
+        }
+        for name, c in cams.items()
+    }
+
+
+def _pick_follower(cfg: dict, follower: str | None) -> str:
+    """Resolve --follower, defaulting to the only registered one when there is no ambiguity."""
+    if follower is not None:
+        if follower not in FOLLOWERS:
+            raise typer.BadParameter(f"--follower must be one of {', '.join(FOLLOWERS)}, got '{follower}'.")
+        _require(cfg, follower)
+        return follower
+    present = [f for f in FOLLOWERS if f in cfg]
+    if len(present) == 1:
+        return present[0]
+    if not present:
+        raise typer.BadParameter(f"No follower is registered yet. Run: pixi run set-port {FOLLOWERS[0]}")
+    raise typer.BadParameter(
+        f"Both followers are registered — pick one with --follower {' or --follower '.join(FOLLOWERS)}. "
+        f"A single-arm policy such as MolmoAct2 drives one arm at a time."
+    )
+
+
+def _follower_cams(cfg: dict, follower: str, shared: bool = True, server: str | None = None) -> dict:
+    """The cameras one follower run should open: its own, plus the shared ones when enabled.
+
+    Two overhead layouts are selectable without re-registering anything, by registering the
+    per-arm overheads *and* the shared one under the same name:
+      shared=True  -> one overhead for both arms (the shared entry wins the name)
+      shared=False -> one overhead per arm (only the arm's own cameras are used)
+    SERVER ("host:port") re-points the shared cameras at scripts/camera_server.py so both arms
+    can read one physical camera at the same time.
+    """
+    own = dict(cfg[follower].get("cameras", {}))
+    shared_cams = dict(cfg.get(SHARED_CAMERAS_KEY, {})) if shared else {}
+    if shared_cams and server:
+        addr, _, port = server.partition(":")
+        shared_cams = _as_zmq(shared_cams, addr, int(port or DEFAULT_SERVER_PORT))
+    # Shared wins the name when enabled: that is what selects the one-overhead layout.
+    cams = {**own, **shared_cams}
+    if cams:
+        # Always report the cameras that are actually in use, and say which registration each
+        # came from. The policy acts on what it sees, so an operator who believes the arm's own
+        # overhead is in use while the shared one silently won would misread every failure.
+        def _source(name: str) -> str:
+            c = cams[name]
+            if name not in shared_cams:
+                return f"own index {c['index_or_path']}"
+            via = (
+                f"shared via the server at {c['server_address']}:{c['port']}"
+                if c["type"] == "zmq"
+                else f"shared index {c['index_or_path']}"
+            )
+            if name in own:
+                via += f" (NOT this arm's index {own[name]['index_or_path']}; drop --shared-cameras to use that)"
+            return via
+
+        typer.secho(
+            f"{follower} cameras: " + ", ".join(f"{n}={_source(n)}" for n in sorted(cams)),
+            fg="yellow" if shared_cams else "blue",
+        )
+        if shared_cams and server:
+            typer.secho(
+                "  start `pixi run camera-server` before this, or connecting will fail.", fg="yellow"
+            )
+        elif shared_cams:
+            typer.secho(
+                "  a shared USB camera only opens in one process at a time — run the arms one after "
+                "the other, or start `pixi run camera-server` and add --shared-server.",
+                fg="yellow",
+            )
+    return cams
+
+
+def _check_shared_server(shared: bool, use_server: bool, addr: str) -> str | None:
+    """Validate the shared-camera options and return the server address to use, or None."""
+    if not use_server:
+        return None
+    if not shared:
+        raise typer.BadParameter("--shared-server has nothing to serve with --no-shared-cameras.")
+    host, _, port = addr.partition(":")
+    if not host or (port and not port.isdigit()):
+        raise typer.BadParameter(f"--server-addr must be 'host' or 'host:port', got '{addr}'.")
+    return addr
 
 
 PASSTHROUGH = {"allow_extra_args": True, "ignore_unknown_options": True}
 
 
-def _add_cameras_display(cmd: list[str], foll: dict, extra: list[str], cameras: bool, display: bool) -> None:
-    """Append the follower's `--robot.cameras` and `--display_data` unless the user passed their own."""
+def _add_cameras_display(cmd: list[str], cams: dict, extra: list[str], cameras: bool, display: bool) -> None:
+    """Append `--robot.cameras` and `--display_data` unless the user passed their own."""
     user_cams = any(a.startswith("--robot.cameras") for a in extra)
     user_disp = any(a.startswith(("--display_data", "--display-data")) for a in extra)
-    if cameras and foll.get("cameras") and not user_cams:
-        cmd.append(f"--robot.cameras={_cameras_arg(foll['cameras'])}")
+    if cameras and cams and not user_cams:
+        cmd.append(f"--robot.cameras={_cameras_arg(cams)}")
     if display and not user_disp:
         cmd.append("--display_data=true")
 
@@ -317,13 +444,25 @@ def find_port(
 def show() -> None:
     """Print the registered arms and cameras."""
     cfg = _load()
-    if not cfg:
-        typer.echo("No arms registered yet. Run: pixi run set-port leader / follower")
+    arms = [r.value for r in Role if r.value in cfg]
+    if not arms:
+        typer.echo(f"No arms registered yet. Run: pixi run set-port {Role.leader_left.value}")
         return
-    for role, info in cfg.items():
-        typer.echo(f"{role:9s} port={info['port']}  id={info['id']}  type={info['type']}")
-        for name, c in info.get("cameras", {}).items():
-            typer.echo(f"          camera '{name}': index={c['index_or_path']} {c['width']}x{c['height']}@{c['fps']} ({c['type']})")
+
+    def _echo_cams(cams: dict, indent: str) -> None:
+        for name, c in sorted(cams.items()):
+            typer.echo(
+                f"{indent}camera '{name}': index={c['index_or_path']} "
+                f"{c['width']}x{c['height']}@{c['fps']} ({c['type']})"
+            )
+
+    for role in arms:
+        info = cfg[role]
+        typer.echo(f"{role:16s} port={info['port']}  id={info['id']}  type={info['type']}")
+        _echo_cams(info.get("cameras", {}), " " * 18)
+    if cfg.get(SHARED_CAMERAS_KEY):
+        typer.echo(f"{'shared':16s} (cameras both followers can use)")
+        _echo_cams(cfg[SHARED_CAMERAS_KEY], " " * 18)
 
 
 @app.command("set-camera")
@@ -340,32 +479,40 @@ def set_camera(
     follower: str = typer.Option(
         "follower_left",
         "--follower",
-        help="Follower arm: follower_left or follower_right."
-    ),    
+        help="Follower arm: follower_left, follower_right, or 'shared' for a camera both arms "
+        "look at (e.g. one overhead view).",
+    ),
 ) -> None:
-    """Attach (or remove) an OpenCV camera on the follower; `teleop` shows it automatically."""
+    """Attach (or remove) an OpenCV camera on a follower, or share one between both."""
     cfg = _load()
-    # Validate follower name
-    if follower not in ("follower_left", "follower_right"):
-        raise typer.BadParameter(
-            "follower must be follower_left or follower_right"
+    if follower not in (*FOLLOWERS, "shared"):
+        raise typer.BadParameter(f"--follower must be one of {', '.join(FOLLOWERS)}, or 'shared'")
+
+    if follower == "shared":
+        cams = cfg.setdefault(SHARED_CAMERAS_KEY, {})
+        also_on = [f for f in FOLLOWERS if name in cfg.get(f, {}).get("cameras", {})]
+    else:
+        cams = _require(cfg, follower).setdefault("cameras", {})
+        also_on = ["shared"] if name in cfg.get(SHARED_CAMERAS_KEY, {}) else []
+
+    if not remove and also_on:
+        # Registering one name both ways is allowed on purpose: it keeps the one-overhead and
+        # two-overhead layouts available at once, selected per run with --shared-cameras.
+        typer.secho(
+            f"note: '{name}' is also registered on {', '.join(also_on)}. Each run picks one of them "
+            f"(--shared-cameras / --no-shared-cameras).",
+            fg="yellow",
         )
 
-    foll = _require(cfg, follower)
-    cams = foll.get("cameras", {})
     if remove:
         cams.pop(name, None)
     else:
         cams[name] = {"type": "opencv", "index_or_path": index, "width": width, "height": height, "fps": fps}
         if fourcc:
             cams[name]["fourcc"] = fourcc
-    foll["cameras"] = cams
     _save(cfg)
 
-    typer.secho(
-        f"{follower} cameras: {foll['cameras'] or '(none)'}",
-        fg="green"
-    )
+    typer.secho(f"{follower} cameras: {cams or '(none)'}", fg="green")
 
 @app.command()
 def check(role: Role) -> None:
@@ -572,10 +719,10 @@ def teleop(
     for role in roles:
         _require(cfg, role)
 
-    # 双腕制御プログラムを起動
+    # 双腕制御プログラムを起動（カレントディレクトリに依存しないよう絶対パスで解決する）
     cmd = [
         sys.executable,
-        "scripts/dual_so101_teleop.py",
+        str(Path(__file__).with_name("dual_so101_teleop.py")),
     ]
 
     # 追加引数を引き継ぐ
@@ -597,11 +744,26 @@ def record(
     overwrite: bool = typer.Option(False, "--overwrite", help="Delete an existing local dataset with this id before recording (lerobot won't overwrite on its own)."),
     resume: bool = typer.Option(False, "--resume", help="Append to an existing dataset; --episodes then means N *additional* episodes (e.g. after `drop`)."),
     max_rel: float = typer.Option(None, "--max-rel", help="Safety cap: max degrees a follower joint may move per control step (e.g. 5)."),
+    follower: str = typer.Option(
+        None,
+        "--follower",
+        help="Which pair to record: follower_left or follower_right (its matching leader drives it). "
+        "Required when both are registered.",
+    ),
+    shared_cameras: bool = typer.Option(
+        True, "--shared-cameras/--no-shared-cameras", help="Use the shared camera(s) as well as this arm's own."
+    ),
+    shared_server: bool = typer.Option(
+        False, "--shared-server", help="Read the shared camera(s) from `pixi run camera-server`."
+    ),
+    server_addr: str = typer.Option(
+        DEFAULT_SERVER_ADDR, "--server-addr", help="host:port of the camera server used by --shared-server."
+    ),
     display: bool = typer.Option(True, "--display/--no-display"),
     keep_viewer: bool = typer.Option(False, "--keep-viewer", help="Leave the Rerun viewer open after exit (default: close it)."),
     cameras: bool = typer.Option(True, "--cameras/--no-cameras"),
 ) -> None:
-    """Record a teleoperated dataset (lerobot-record) using both saved arms + cameras. Extra flags forwarded.
+    """Record a teleoperated dataset (lerobot-record) for one leader/follower pair. Extra flags forwarded.
 
     Recording starts automatically; control it from the (focused) terminal with the arrow keys:
     Right=stop the current episode and continue, Left=re-record it, Esc=stop the whole session.
@@ -609,13 +771,14 @@ def record(
     if overwrite and resume:
         raise typer.BadParameter("--overwrite and --resume are mutually exclusive.")
     cfg = _load()
-    lead = _require(cfg, "leader")
-    foll = _require(cfg, "follower")
+    arm = _pick_follower(cfg, follower)
+    lead = _require(cfg, LEADER_OF[arm])
+    server = _check_shared_server(shared_cameras, shared_server, server_addr)
     repo = _resolve_repo(repo_id, for_creation=not resume)
     _maybe_overwrite(repo, overwrite)
     cmd = [
         "lerobot-record",
-        *_arm_flags("robot", foll),
+        *_arm_flags("robot", cfg[arm]),
         *_arm_flags("teleop", lead),
         f"--dataset.repo_id={repo}",
         f"--dataset.num_episodes={episodes}",
@@ -633,7 +796,7 @@ def record(
     if reset_time is not None:
         cmd.append(f"--dataset.reset_time_s={reset_time}")
     extra = list(ctx.args)
-    _add_cameras_display(cmd, foll, extra, cameras, display)
+    _add_cameras_display(cmd, _follower_cams(cfg, arm, shared_cameras, server), extra, cameras, display)
     _add_max_rel(cmd, extra, max_rel)
     _run(cmd + extra, cleanup_rerun=display and not keep_viewer)
 
@@ -699,25 +862,57 @@ def evaluate(
     push: bool = typer.Option(False, "--push/--no-push"),
     overwrite: bool = typer.Option(False, "--overwrite", help="Delete an existing local eval dataset with this id first."),
     max_rel: float = typer.Option(None, "--max-rel", help="Safety cap: max degrees the follower may move per step (e.g. 5). Recommended for autonomous eval to limit sudden motion."),
+    follower: str = typer.Option(
+        None,
+        "--follower",
+        help="Which arm the policy drives: follower_left or follower_right. Required when both are "
+        "registered — MolmoAct2 and other single-arm policies command six joints, i.e. one arm.",
+    ),
+    shared_cameras: bool = typer.Option(
+        True,
+        "--shared-cameras/--no-shared-cameras",
+        help="Use the shared camera(s) — one overhead for both arms. --no-shared-cameras uses only "
+        "this arm's own, i.e. one overhead per arm.",
+    ),
+    shared_server: bool = typer.Option(
+        False,
+        "--shared-server",
+        help="Read the shared camera(s) from `pixi run camera-server` instead of opening the device. "
+        "Required to run both arms at the same time off one physical camera.",
+    ),
+    server_addr: str = typer.Option(
+        DEFAULT_SERVER_ADDR, "--server-addr", help="host:port of the camera server used by --shared-server."
+    ),
+    device: str = typer.Option(None, "--device", help="Inference device: cuda / mps / cpu (auto-detected if omitted)."),
     display: bool = typer.Option(True, "--display/--no-display"),
     keep_viewer: bool = typer.Option(False, "--keep-viewer", help="Leave the Rerun viewer open after exit (default: close it)."),
     cameras: bool = typer.Option(True, "--cameras/--no-cameras"),
 ) -> None:
-    """Run a trained policy on the follower and record eval episodes (lerobot-rollout, episodic strategy)."""
+    """Run a trained policy on one follower and record eval episodes (lerobot-rollout, episodic strategy).
+
+    Both arms can run at the same time: start `pixi run camera-server`, then launch this once per
+    follower with --shared-server and a different --repo-id. The two runs stay independent — each
+    reads the latest frame and infers on its own clock, so the arms are not synchronised.
+    """
     if not repo_id.split("/", 1)[-1].startswith("rollout_"):
         raise typer.BadParameter(
             "lerobot-rollout only accepts dataset names starting with 'rollout_' "
             f"(e.g. --repo-id rollout_{repo_id.split('/', 1)[-1]})."
         )
     cfg = _load()
-    foll = _require(cfg, "follower")  # the policy drives the follower; no leader needed
+    # The policy drives the follower, so no leader is needed — but resolve the arm and the
+    # options before --overwrite deletes anything.
+    arm = _pick_follower(cfg, follower)
+    server = _check_shared_server(shared_cameras, shared_server, server_addr)
     repo = _resolve_repo(repo_id, for_creation=True)
     _maybe_overwrite(repo, overwrite)
     # lerobot >=0.6: lerobot-record is collection-only; policies are deployed with lerobot-rollout.
     cmd = [
-        "lerobot-rollout",
+        # = lerobot-rollout, but loads weights on CPU first so large policies (MolmoAct2) fit a 16 GB GPU.
+        sys.executable,
+        str(Path(__file__).with_name("rollout_cpu_load.py")),
         "--strategy.type=episodic",
-        *_arm_flags("robot", foll),
+        *_arm_flags("robot", cfg[arm]),
         f"--policy.path={_resolve_policy(policy)}",
         f"--dataset.repo_id={repo}",
         f"--dataset.num_episodes={episodes}",
@@ -728,7 +923,12 @@ def evaluate(
         "--dataset.no_stamp=true",  # keep the name as typed (see `record`), so --overwrite works
     ]
     extra = list(ctx.args)
-    _add_cameras_display(cmd, foll, extra, cameras, display)
+    # Without this, lerobot-rollout runs on the device saved in the checkpoint config;
+    # Hub checkpoints such as MolmoAct2 save "cpu", which is always "available".
+    if not any(a.startswith(("--device", "--policy.device")) for a in extra):
+        dev = device or _auto_device()
+        cmd += [f"--device={dev}", f"--policy.device={dev}"]
+    _add_cameras_display(cmd, _follower_cams(cfg, arm, shared_cameras, server), extra, cameras, display)
     _add_max_rel(cmd, extra, max_rel)
     _run(cmd + extra, cleanup_rerun=display and not keep_viewer)
 
@@ -738,13 +938,15 @@ def replay(
     ctx: typer.Context,
     repo_id: str = typer.Option(..., "--repo-id", help="Dataset id ('name' → prefixed with your HF user)."),
     episode: int = typer.Option(0, "--episode", help="Episode index to replay on the follower."),
+    follower: str = typer.Option(
+        None, "--follower", help="Which arm to replay on: follower_left or follower_right."
+    ),
 ) -> None:
     """Replay one recorded episode on the follower (lerobot-replay). Extra flags are forwarded."""
-    cfg = _load()
-    foll = _require(cfg, "follower")  # replay drives the follower; no leader/cameras needed
+    cfg = _load()  # replay drives the follower; no leader/cameras needed
     cmd = [
         "lerobot-replay",
-        *_arm_flags("robot", foll),
+        *_arm_flags("robot", cfg[_pick_follower(cfg, follower)]),
         f"--dataset.repo_id={_resolve_repo(repo_id)}",
         f"--dataset.episode={episode}",
     ]
