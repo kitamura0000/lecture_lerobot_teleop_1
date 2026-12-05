@@ -17,11 +17,11 @@ SO-100 / SO-101 のテレオペアームで使う Feetech サーボ SDK を含�
 
 ```mermaid
 flowchart TD
-    A["pixi をインストール + pixi install (Step 1-2)"] --> B["set-port leader と follower (5.1)"]
+    A["pixi をインストール + pixi install (Step 1-2)"] --> B["各アームを set-port (5.1)"]
     B --> C{"check: 6モータすべて応答? (5.2)"}
     C -->|"いいえ / 新品"| D["setup-motors — ID振り (5.2 分岐B)"]
     D --> C
-    C -->|"はい"| E["calibrate leader と follower (5.3)"]
+    C -->|"はい"| E["各アームを calibrate (5.3)"]
     E --> F["set-camera — 任意 (4, 5.4)"]
     F --> G["teleop — 操作とカメラ確認 (5)"]
     G --> H["record でデータ収集 (6.1)"]
@@ -44,7 +44,7 @@ flowchart TD
 
 | コマンド | 接続するもの | メモ |
 | --- | --- | --- |
-| `set-port leader` / `follower` | その**片方**のアームの USB | 検出のため「抜いて」と促されます。1本ずつ接続 |
+| `set-port leader_left` / `follower_left` / … | その**片方**のアームの USB | 検出のため「抜いて」と促されます。1本ずつ接続 |
 | `setup-motors <role>` | アーム基板 + **モータ電源**、モータは**1個ずつ** | 画面の指示に従う |
 | `check` / `calibrate <role>` | そのアームの USB **+ モータ電源** | |
 | `teleop`, `record` | **両方**のアームの USB + **両方通電** + カメラ USB | leader=teleop, follower=robot |
@@ -117,18 +117,20 @@ pixi run ffmpeg-version  # pixi が入れた ffmpeg のバージョンを表示
 pixi run find-cameras    # 接続中のカメラを列挙しサンプル画像を保存
 
 # SO-101 アーム操作 — 役割ごとに一度登録すれば、以降 port/id は不要:
-pixi run set-port leader      # リーダーのシリアルポート(と id)を検出して保存
-pixi run set-port follower    # フォロワーも同様
+pixi run set-port leader_left      # そのアームのシリアルポート(と id)を検出して保存
+pixi run set-port follower_left
+pixi run set-port leader_right     # 2組目は任意
+pixi run set-port follower_right
 pixi run arms                 # 登録済みのアームを表示
-pixi run check follower       # 保存済みポートでモータ診断
+pixi run check follower_left  # 保存済みポートでモータ診断
 pixi run setup-motors leader  # 保存済みポートでモータID振り
-pixi run set-camera front --index 0  # フォロワーにカメラを付ける（5.4 参照）
-pixi run calibrate leader     # 保存済み port/id でキャリブレーション
+pixi run set-camera cam1 --follower follower_left --index 1   # 5.4 参照
+pixi run calibrate leader_left  # 保存済み port/id でキャリブレーション
 pixi run teleop               # 両アームでテレオペ（+ビューアにカメラ表示）— 引数不要!
 
 # 模倣学習パイプライン（Step 6 参照）:
-pixi run record --task "Grab the cube" --repo-id record-test --episodes 5
-pixi run replay --repo-id record-test --episode 0   # 録画をフォロワーで再生
+pixi run record --task "Grab the cube" --repo-id record-test --episodes 5 --follower follower_left
+pixi run replay --repo-id record-test --episode 0 --follower follower_left   # 録画をフォロワーで再生
 pixi run viz    --repo-id record-test --episode 0   # エピソードを Rerun ビューアで可視化
 pixi run upload --repo-id record-test               # ローカルのデータセットを Hub へ
 pixi run train  --repo-id record-test
@@ -169,13 +171,15 @@ pixi run find-cameras opencv --record-time-s 2 --output-dir outputs/cam_check
 新品アームの流れは **ポート登録 → モータID振り → キャリブレーション → テレオペ** です。
 
 > デフォルトの type は `so101_leader` / `so101_follower`。SO-100 や Koch の場合は登録時に
-> `--type` を渡します。例: `pixi run set-port leader --type so100_leader`。
+> `--type` を渡します。例: `pixi run set-port leader_left --type so100_leader`。
 
 ### 5.1 各アームのポートを登録（一度だけ）
 
 ```bash
-pixi run set-port leader      # プロンプトでリーダー基板「だけ」を抜いて Enter → 再接続
-pixi run set-port follower    # フォロワーも同様
+pixi run set-port leader_left      # プロンプトでその基板「だけ」を抜いて Enter → 再接続
+pixi run set-port follower_left
+pixi run set-port leader_right     # 2組目は任意
+pixi run set-port follower_right
 pixi run arms                 # 保存内容を確認
 ```
 
@@ -188,7 +192,7 @@ pixi run arms                 # 保存内容を確認
 必要かどうかはアームの状態次第です。**まず `check` で状態を確認**します:
 
 ```bash
-pixi run check follower    # leader も: pixi run check leader
+pixi run check follower_left    # leader も: pixi run check leader_left
 ```
 
 出力に応じて分岐します:
@@ -230,9 +234,10 @@ pixi run setup-motors follower --motor 2,4    # 複数（1個ずつ）
 ### 5.3 確認・キャリブレーション・テレオペ
 
 ```bash
-pixi run check follower    # 全モータが応答し範囲内か確認
-pixi run calibrate follower
-pixi run calibrate leader
+pixi run check follower_left    # 全モータが応答し範囲内か確認
+pixi run calibrate follower_left
+pixi run calibrate leader_left
+#   ... 2組目を登録しているなら follower_right / leader_right も同様に
 pixi run teleop            # リーダーでフォロワーを操作 — port/id 不要
 ```
 
@@ -246,8 +251,9 @@ pixi run teleop            # リーダーでフォロワーを操作 — port/id
 調べ、次のように登録します:
 
 ```bash
-pixi run set-camera front --index 0                         # 既定 640x480@30
-pixi run set-camera wrist --index 2 --width 1280 --height 720
+pixi run set-camera cam1 --follower follower_left  --index 1   # 既定 640x480@30
+pixi run set-camera cam1 --follower follower_right --index 2   # もう一方の腕のカメラ
+pixi run set-camera cam0 --follower shared --index 0           # 両腕で共有する視点
 pixi run arms                                               # 登録済みカメラを確認
 pixi run teleop                                             # 自動でビューアが開く
 ```
@@ -259,7 +265,7 @@ pixi run teleop                                             # 自動でビュー
 pixi run teleop --no-cameras   # アームのみ（カメラ取得なし）
 pixi run teleop --no-display   # カメラは動かすがビューアは開かない
 pixi run teleop --keep-viewer  # 実行終了後も Rerun ビューアを残す
-pixi run set-camera front --remove   # カメラを外す
+pixi run set-camera cam1 --follower follower_left --remove   # カメラを外す
 ```
 
 > lerobot は `rr.spawn()` で Rerun ビューアを起動し、終了処理をしないため、放っておくと実行後も
@@ -303,11 +309,20 @@ pixi run set-camera front --remove   # カメラを外す
 再利用して **port も id も書かずに**実行できます。公式の
 [模倣学習チュートリアル](https://huggingface.co/docs/lerobot/il_robots)に対応します。
 
+> **この章は1本のアームで進めます。** アームを2組登録している場合は、`record` / `eval` / `replay` に
+> `--follower follower_left`（または `follower_right`）を付けて、どちらを使うか指定してください。
+> 1組しか登録していなければ省略できます。`record` は指定した follower と対になる leader
+> （`follower_left` なら `leader_left`）を自動で使います。
+>
+> 2本を同時に動かすのは学習済みポリシーの実行だけで、そちらは
+> [docs/molmoact2_dual_so101_ja.md](docs/molmoact2_dual_so101_ja.md) を参照してください。
+
 ### 6.1 データセットを記録
 
 ```bash
 pixi run hf-login    # --push でアップロードする場合のみ必要
-pixi run record --task "Grab the black cube" --repo-id record-test --episodes 5
+pixi run record --task "Grab the black cube" --repo-id record-test --episodes 5 \
+  --follower follower_left
 ```
 
 - `--repo-id name` は `<HFユーザー or local>/name` として保存されます。明示するなら `user/name`。
@@ -320,7 +335,7 @@ lerobot は既存データセットを上書きしません（`FileExistsError`�
 
 ```bash
 pixi run record ... --repo-id record-test --overwrite        # 削除して新規作成
-pixi run record ... --repo-id record-test --resume=true      # 追記（エピソード追加）
+pixi run record ... --repo-id record-test --resume           # 追記（エピソード追加）
 pixi run record ... --repo-id record-test-2                  # 別名にする
 ```
 
@@ -369,7 +384,8 @@ pixi run train --repo-id record-test          # ACT、device は自動判定（m
 ```bash
 pixi run eval \
   --policy outputs/train/act_record-test/checkpoints/last/pretrained_model \
-  --task "Grab the black cube" --repo-id rollout_record-test --episodes 10
+  --task "Grab the black cube" --repo-id rollout_record-test --episodes 10 \
+  --follower follower_left
 ```
 
 - ポリシーを**フォロワーのみ**で実行し（リーダー不要）、評価エピソードを記録します。データセット名は
@@ -387,7 +403,7 @@ pixi run eval \
 replay は録画済みエピソードのアクションを**フォロワー**で再生します。学習前のデータ確認に便利です:
 
 ```bash
-pixi run replay --repo-id record-test --episode 0
+pixi run replay --repo-id record-test --episode 0 --follower follower_left
 ```
 
 viz はエピソード（カメラ画像・状態・アクション）を Rerun ビューアで可視化します。ロボット不要なので

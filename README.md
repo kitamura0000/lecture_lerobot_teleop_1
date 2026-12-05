@@ -17,11 +17,11 @@ which adds the Feetech servo SDK used to drive SO-100 / SO-101 teleop arms.
 
 ```mermaid
 flowchart TD
-    A["Install pixi + pixi install (Step 1-2)"] --> B["set-port leader and follower (5.1)"]
+    A["Install pixi + pixi install (Step 1-2)"] --> B["set-port each arm (5.1)"]
     B --> C{"check: all 6 motors respond? (5.2)"}
     C -->|"no / fresh arm"| D["setup-motors — assign IDs (5.2 Branch B)"]
     D --> C
-    C -->|"yes"| E["calibrate leader and follower (5.3)"]
+    C -->|"yes"| E["calibrate each arm (5.3)"]
     E --> F["set-camera — optional (4, 5.4)"]
     F --> G["teleop — verify control + cameras (5)"]
     G --> H["record a dataset (6.1)"]
@@ -45,7 +45,7 @@ run on a remote/Linux GPU box).
 
 | Command | Plug in | Notes |
 | --- | --- | --- |
-| `set-port leader` / `follower` | that **one** arm's USB | you'll be asked to *unplug* it to detect the port — connect one at a time |
+| `set-port leader_left` / `follower_left` / … | that **one** arm's USB | you'll be asked to *unplug* it to detect the port — connect one at a time |
 | `setup-motors <role>` | the arm's controller + **motor power**, then motors **one at a time** | follow the prompts |
 | `check` / `calibrate <role>` | that arm's USB **+ motor power** | |
 | `teleop`, `record` | **both** arms' USB + **both powered** + cameras' USB | leader=teleop, follower=robot |
@@ -121,18 +121,20 @@ pixi run ffmpeg-version  # print the ffmpeg version pixi installed
 pixi run find-cameras    # list connected cameras and save a sample image
 
 # SO-101 arm workflow — register each arm once, then no ports/ids to type:
-pixi run set-port leader      # detect & save the leader's serial port (and id)
-pixi run set-port follower    # same for the follower
+pixi run set-port leader_left      # detect & save this arm's serial port (and id)
+pixi run set-port follower_left
+pixi run set-port leader_right     # a second pair is optional
+pixi run set-port follower_right
 pixi run arms                 # show the registered arms
-pixi run check follower       # per-motor diagnostic on the saved port
+pixi run check follower_left  # per-motor diagnostic on the saved port
 pixi run setup-motors leader  # assign motor IDs using the saved port
-pixi run set-camera front --index 0  # attach a camera to the follower (see Step 5.4)
-pixi run calibrate leader     # calibrate using the saved port/id
+pixi run set-camera cam1 --follower follower_left --index 1   # see Step 5.4
+pixi run calibrate leader_left  # calibrate using the saved port/id
 pixi run teleop               # teleoperate (+ cameras in a viewer) — no args!
 
 # Imitation-learning pipeline (see Step 6):
-pixi run record --task "Grab the cube" --repo-id record-test --episodes 5
-pixi run replay --repo-id record-test --episode 0   # play a recording back on the follower
+pixi run record --task "Grab the cube" --repo-id record-test --episodes 5 --follower follower_left
+pixi run replay --repo-id record-test --episode 0 --follower follower_left --follower follower_left
 pixi run viz    --repo-id record-test --episode 0   # visualize an episode in a Rerun viewer
 pixi run upload --repo-id record-test               # push the local dataset to the Hub
 pixi run train  --repo-id record-test
@@ -176,13 +178,15 @@ role**, after which no command needs a port or id. The saved ports live in
 
 > The default device types are `so101_leader` / `so101_follower`. For SO-100 or
 > Koch arms, pass `--type` when registering, e.g.
-> `pixi run set-port leader --type so100_leader`.
+> `pixi run set-port leader_left --type so100_leader`.
 
 ### 5.1 Register each arm's port (once)
 
 ```bash
-pixi run set-port leader      # when prompted, unplug ONLY the leader board, press Enter, reconnect
-pixi run set-port follower    # same for the follower
+pixi run set-port leader_left      # when prompted, unplug ONLY that board, press Enter, reconnect
+pixi run set-port follower_left
+pixi run set-port leader_right     # a second pair is optional
+pixi run set-port follower_right
 pixi run arms                 # confirm what was saved
 ```
 
@@ -196,7 +200,7 @@ to choose your own.
 Whether you need this depends on the arm's state. **Run `check` first to find out:**
 
 ```bash
-pixi run check follower    # and: pixi run check leader
+pixi run check follower_left    # and: pixi run check leader_left
 ```
 
 Then pick the branch that matches the output:
@@ -242,9 +246,10 @@ lerobot's per-motor primitive.)
 ### 5.3 Check, calibrate, teleoperate
 
 ```bash
-pixi run check follower    # confirm every motor responds and is in range
-pixi run calibrate follower
-pixi run calibrate leader
+pixi run check follower_left    # confirm every motor responds and is in range
+pixi run calibrate follower_left
+pixi run calibrate leader_left
+#   ... repeat for follower_right / leader_right if a second pair is registered
 pixi run teleop            # drives follower from leader — no ports/ids needed
 ```
 
@@ -258,8 +263,9 @@ opens a [Rerun](https://rerun.io) viewer with the live camera feeds and joint
 data. First get each camera's index from `pixi run find-cameras` (Step 4), then:
 
 ```bash
-pixi run set-camera front --index 0                         # 640x480@30 by default
-pixi run set-camera wrist --index 2 --width 1280 --height 720
+pixi run set-camera cam1 --follower follower_left  --index 1   # 640x480@30 by default
+pixi run set-camera cam1 --follower follower_right --index 2   # the other arm's own camera
+pixi run set-camera cam0 --follower shared --index 0           # one view both arms use
 pixi run arms                                               # confirm registered cameras
 pixi run teleop                                             # opens the viewer automatically
 ```
@@ -271,7 +277,7 @@ the viewer shows the camera images. Toggles:
 pixi run teleop --no-cameras   # arms only, no camera capture
 pixi run teleop --no-display   # run cameras but don't open the viewer window
 pixi run teleop --keep-viewer  # leave the Rerun viewer open after the run ends
-pixi run set-camera front --remove   # drop a camera
+pixi run set-camera cam1 --follower follower_left --remove   # drop a camera
 ```
 
 > lerobot spawns the Rerun viewer with `rr.spawn()` and never closes it, so it
@@ -320,11 +326,20 @@ Once teleop works, you can collect a dataset, train a policy, and evaluate it �
 all reusing the saved arms/cameras, so no ports or ids in any command. This
 mirrors the official [imitation-learning tutorial](https://huggingface.co/docs/lerobot/il_robots).
 
+> **This section uses one arm.** With two pairs registered, pass
+> `--follower follower_left` (or `follower_right`) to `record` / `eval` / `replay` to say which one.
+> It can be omitted when only one follower is registered. `record` pairs the follower with its
+> matching leader (`follower_left` -> `leader_left`) on its own.
+>
+> Driving both arms at once is only for running a trained policy; see
+> [docs/molmoact2_dual_so101_ja.md](docs/molmoact2_dual_so101_ja.md).
+
 ### 6.1 Record a dataset
 
 ```bash
 pixi run hf-login    # only needed if you will upload with --push
-pixi run record --task "Grab the black cube" --repo-id record-test --episodes 5
+pixi run record --task "Grab the black cube" --repo-id record-test --episodes 5 \
+  --follower follower_left
 ```
 
 - `--repo-id name` is stored as `<your-HF-user-or-local>/name`; pass `user/name`
@@ -338,7 +353,7 @@ recording you have three choices:
 
 ```bash
 pixi run record ... --repo-id record-test --overwrite        # delete & start fresh
-pixi run record ... --repo-id record-test --resume=true      # append more episodes
+pixi run record ... --repo-id record-test --resume           # append more episodes
 pixi run record ... --repo-id record-test-2                  # just use a new name
 ```
 
@@ -390,7 +405,8 @@ pixi run train --repo-id record-test          # ACT; device auto-detected (mps/c
 ```bash
 pixi run eval \
   --policy outputs/train/act_record-test/checkpoints/last/pretrained_model \
-  --task "Grab the black cube" --repo-id rollout_record-test --episodes 10
+  --task "Grab the black cube" --repo-id rollout_record-test --episodes 10 \
+  --follower follower_left
 ```
 
 - Runs the policy on the **follower only** (no leader) and records eval episodes.
@@ -412,7 +428,7 @@ Replay plays a recorded episode's actions back on the **follower** — handy to
 sanity-check a dataset before training:
 
 ```bash
-pixi run replay --repo-id record-test --episode 0
+pixi run replay --repo-id record-test --episode 0 --follower follower_left
 ```
 
 Visualize an episode (camera frames, states, actions) in a Rerun viewer — no
