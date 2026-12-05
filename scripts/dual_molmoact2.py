@@ -68,36 +68,68 @@ def _camera_config(spec: dict):
     return OpenCVCameraConfig(**kwargs)
 
 
-def _action_order(robot, policy) -> list[str]:
-    """Joint names in the order the policy emits them.
+def _align(names: list[str], ckpt, *, what: str) -> list[str]:
+    """Order joint names the way the checkpoint emits and consumes them.
 
-    The policy returns a bare tensor, so the names are what give each column a motor. The
-    checkpoint's order wins when it covers exactly the robot's joints; otherwise the robot's
-    own order is the only meaningful one (same rule lerobot's rollout applies).
+    The policy flattens these into a tensor, so the order is what gives each column a motor.
+    The checkpoint's order wins when it covers exactly the robot's joints; a differing *set*
+    means the two describe different things and the robot's own order is the only meaningful
+    one. Same rule lerobot's rollout applies.
     """
-    names = [k for k in robot.action_features if k.endswith(".pos")]
-    ckpt = getattr(policy.config, "action_feature_names", None)
     if not ckpt:
         return names
     if set(ckpt) != set(names):
         logger.warning(
-            "checkpoint joints %s differ from the robot's %s; using the robot's order", ckpt, names
+            "checkpoint %s joints %s differ from the robot's %s; using the robot's order",
+            what,
+            list(ckpt),
+            names,
         )
         return names
     if list(ckpt) != names:
-        logger.warning("reordering actions to the checkpoint's joint order %s", list(ckpt))
+        logger.warning("reordering %s to the checkpoint's joint order %s", what, list(ckpt))
     return list(ckpt)
 
 
-def _predict_chunk(policy, pre, post, obs: dict, device, task: str, robot_type: str):
+def _action_order(robot, policy) -> list[str]:
+    """Joint names in the order the policy emits actions."""
+    names = [k for k in robot.action_features if k.endswith((".pos", ".vel"))]
+    return _align(names, getattr(policy.config, "action_feature_names", None), what="action")
+
+
+def _observation_features(robot, policy, shared_specs: dict) -> dict:
+    """Dataset feature spec for one arm's observation, including the shared cameras.
+
+    `get_observation()` hands back one float per motor plus one frame per camera, but the
+    policy wants a packed `observation.state` vector and `observation.images.*` entries.
+    This builds the spec `build_dataset_frame` needs to do that packing, with the motor
+    entries already in the checkpoint's order so the state vector matches training.
+    The shared cameras are added here because this process owns them, not the robot.
+    """
+    from lerobot.utils.feature_utils import hw_to_dataset_features
+
+    hw = dict(robot.observation_features)
+    motors = [k for k, v in hw.items() if not isinstance(v, tuple)]
+    ordered = _align(motors, getattr(policy.config, "action_feature_names", None), what="state")
+    hw = {**{k: hw[k] for k in ordered}, **{k: v for k, v in hw.items() if k not in ordered}}
+    for name, spec in shared_specs.items():
+        hw[name] = (spec["height"], spec["width"], 3)
+    return hw_to_dataset_features(hw, "observation")
+
+
+def _predict_chunk(policy, pre, post, obs: dict, obs_features: dict, device, task: str, robot_type: str):
     """One forward pass -> the whole action chunk, as a (steps, joints) tensor."""
     import torch
     from lerobot.policies import prepare_observation_for_inference
     from lerobot.processor import policy_output_to_transition, transition_to_policy_action
+    from lerobot.utils.feature_utils import build_dataset_frame
 
+    # Raw robot values -> `observation.state` + `observation.images.*`. Without this,
+    # prepare_observation_for_inference() calls torch.from_numpy() on the bare motor floats.
+    frame = build_dataset_frame(obs_features, obs, prefix="observation")
     amp = device.type == "cuda" and policy.config.use_amp
     with torch.inference_mode(), (torch.autocast(device_type=device.type) if amp else nullcontext()):
-        batch = prepare_observation_for_inference(copy(obs), device, task, robot_type)
+        batch = prepare_observation_for_inference(copy(frame), device, task, robot_type)
         batch = pre(batch)
         chunk = transition_to_policy_action(policy_output_to_transition(policy.predict_action_chunk(batch)))
         chunk = post(chunk)
@@ -118,13 +150,16 @@ class Arm:
         self.task = task
         self.queue: deque[dict[str, float]] = deque()
         self.inferences = 0
+        self.obs_features: dict = {}  # filled once the policy is loaded
 
     def step(self, policy, pre, post, device, order, shared_frames: dict, max_steps: int) -> None:
         if not self.queue:
             obs = self.robot.get_observation()
             obs.update(shared_frames)  # the overhead view this process owns
             t0 = time.perf_counter()
-            chunk = _predict_chunk(policy, pre, post, obs, device, self.task, self.robot.name)
+            chunk = _predict_chunk(
+                policy, pre, post, obs, self.obs_features, device, self.task, self.robot.name
+            )
             self.inferences += 1
             logger.info(
                 "%s: inference %d took %.0f ms -> %d steps",
@@ -138,7 +173,7 @@ class Arm:
         self.robot.send_action(self.queue.popleft())
 
 
-def build_arms(cfg: dict, args) -> tuple[list, dict]:
+def build_arms(cfg: dict, args) -> tuple[list, dict, dict]:
     """Create both followers (own cameras only) and open the shared cameras here."""
     from lerobot.cameras.opencv import OpenCVCamera
     from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
@@ -176,7 +211,7 @@ def build_arms(cfg: dict, args) -> tuple[list, dict]:
             )
         )
         robots.append(Arm(key, robot, tasks[key]))
-    return robots, shared_cams
+    return robots, shared_cams, shared_specs
 
 
 def load_policy(args):
@@ -249,9 +284,11 @@ def main() -> None:
         logger.warning("running on the CPU: inference will take many seconds per chunk")
 
     cfg = _load()
-    arms, shared_cams = build_arms(cfg, args)
+    arms, shared_cams, shared_specs = build_arms(cfg, args)
     policy, pre, post, device = load_policy(args)
     order = _action_order(arms[0].robot, policy)
+    for arm in arms:
+        arm.obs_features = _observation_features(arm.robot, policy, shared_specs)
     max_steps = int(getattr(policy.config, "n_action_steps", 0)) or 1 << 30
 
     connected = []
@@ -266,7 +303,8 @@ def main() -> None:
             if not arm.robot.is_calibrated:
                 raise SystemExit(f"{arm.name} is not calibrated. Run: pixi run calibrate {arm.name}")
 
-        logger.info("all connected. Joint order: %s", order)
+        logger.info("all connected. Action joints: %s", order)
+        logger.info("observation features: %s", sorted(arms[0].obs_features))
         if args.connect_only:
             logger.info("--connect-only: nothing was moved.")
             return
