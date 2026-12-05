@@ -86,6 +86,9 @@ train = "python scripts/so101.py train"              # usage: pixi run train --r
 # A single-arm policy (MolmoAct2) drives one arm, so --follower is required when both are
 # registered. Run it once per arm; add --shared-server to run both at the same time.
 eval = "python scripts/so101.py eval"                # usage: pixi run eval --policy <ckpt> --task "..." --repo-id eval_name --follower follower_left
+# Both arms from ONE policy instance, so only one copy of the weights sits on the GPU
+# (~11 GB instead of ~22 GB). Takes turns on the GPU; no dataset is recorded.
+dual-eval = "python scripts/dual_molmoact2.py"       # usage: pixi run -e molmoact2 dual-eval --task-left "..." --task-right "..."
 policy-test = "python scripts/so101.py policy-test"  # offline inference smoke test (no robot needed)
 
 # Low-level fallback if you prefer raw lerobot port detection:
