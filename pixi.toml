@@ -51,6 +51,10 @@ pip = "*"
 lerobot = { version = "==0.7.0", extras = ["feetech", "core-scripts", "training"] }
 # scripts/so101.py is a typer CLI; lerobot no longer pulls typer in transitively.
 typer = ">=0.12"
+# scripts/camera_server.py publishes the shared cameras over ZMQ and lerobot's `zmq` camera
+# subscribes to them. lerobot only pulls pyzmq in via robot extras we do not use (lekiwi /
+# unitree_g1), so request it here. Same bound as lerobot's own `pyzmq-dep` extra.
+pyzmq = ">=26.2.1,<28.0.0"
 
 # --- Tasks (run with `pixi run <name>`) -----------------------------------
 [tasks]

@@ -82,9 +82,13 @@ pixi run arms                        # 登録内容を確認
 通常のハンズオン環境とは別の環境 `molmoact2` を用意してあります。既定の環境は変わりません。
 
 ```bash
+pixi install                 # 既定環境（camera-server はこちらで動く）
 pixi install -e molmoact2
 pixi run -e molmoact2 python -c "import torch; print(torch.cuda.is_available())"   # True になること
 ```
+
+`pixi.toml` に `pyzmq` を追加してあります（lerobot は使わない robot extra 経由でしか入れてくれないため）。
+2本同時実行には両方の環境に必要なので、**`pixi install` と `pixi install -e molmoact2` の両方**を実行してください。
 
 以降、MolmoAct2 を使うコマンドは `pixi run -e molmoact2 ...` の形で実行します。
 
@@ -299,6 +303,7 @@ follower_left cameras: cam0=shared via the server at 127.0.0.1:5555, cam1=own in
 | `transformers` が無いというエラー | `-e molmoact2` を付け忘れている |
 | CUDA のメモリ不足 | `--policy.dtype=bfloat16` を付ける。2本同時なら GPU が24GB以上あるか。他のプロセスが GPU を使っていないか |
 | カメラが `device busy` で開けない | 俯瞰を共有したまま2本同時に起動している。`pixi run camera-server` + `--shared-server` を使うか、逐次実行にする |
+| `No module named 'zmq'` | `pixi install` を実行する。pyzmq は lerobot が使わない extra 経由でしか入らないため、このリポジトリで明示的に指定しています。molmoact2 環境でも使うので `pixi install -e molmoact2` も |
 | ZMQ カメラの接続に失敗する | `pixi run camera-server` を先に起動したか。`--server-addr` のホスト/ポートが合っているか |
 | 動きがとても遅い・固まる | ログの `device=` が `cpu` になっていないか（`--device cuda` を明示）。`--no-display` を付ける |
 | 的外れな動きをする | 指示文を具体的にする、照明と背景を単純にする、俯瞰にもう1本の腕が写り込んでいないか確認する |

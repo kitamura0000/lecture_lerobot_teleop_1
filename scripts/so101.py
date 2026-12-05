@@ -239,6 +239,17 @@ def _check_shared_server(shared: bool, use_server: bool, addr: str) -> str | Non
     host, _, port = addr.partition(":")
     if not host or (port and not port.isdigit()):
         raise typer.BadParameter(f"--server-addr must be 'host' or 'host:port', got '{addr}'.")
+    # lerobot connects its cameras only after the policy is loaded, and MolmoAct2 takes minutes
+    # to load 21.8 GB. Fail now rather than there.
+    try:
+        import zmq  # noqa: F401
+    except ImportError as exc:
+        raise typer.BadParameter(
+            f"--shared-server needs pyzmq, which is not installed ({exc}). lerobot only pulls it in "
+            f"through robot extras this project does not use; it is declared in pixi.toml, so run "
+            f"`pixi install` (and `pixi install -e molmoact2` for that environment). Without it, run "
+            f"the arms one after the other instead of using --shared-server."
+        ) from exc
     return addr
 
 

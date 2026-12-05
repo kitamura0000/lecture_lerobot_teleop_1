@@ -68,13 +68,23 @@ def main() -> None:
         )
 
     config = build_config(cams)
+
+    # Imported here so --help and the config checks above work without the full stack.
+    # Import before opening any camera, so a missing dependency is reported immediately.
+    try:
+        from lerobot.cameras.zmq.image_server import ImageServer
+    except ImportError as exc:
+        raise SystemExit(
+            f"{exc}\n\n"
+            "The ZMQ camera needs pyzmq, which lerobot only pulls in through robot extras this\n"
+            "project does not use. It is declared in pixi.toml — install it with:\n"
+            "    pixi install\n"
+        ) from exc
+
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     for name, c in config["cameras"].items():
         logging.info("serving '%s': device %s at %sx%s", name, c["device_id"], c["shape"][1], c["shape"][0])
     logging.info("publishing on tcp://*:%d at %d fps — Ctrl+C to stop", args.port, config["fps"])
-
-    # Imported here so --help works without a full lerobot/opencv/zmq stack present.
-    from lerobot.cameras.zmq.image_server import ImageServer
 
     ImageServer(config, port=args.port).run()
 
