@@ -337,10 +337,21 @@ def set_camera(
         None, help="Pixel format, e.g. 'MJPG'. Fixes 'failed to set fps' at higher resolutions on some USB webcams."
     ),
     remove: bool = typer.Option(False, "--remove", help="Remove this camera instead of adding it."),
+    follower: str = typer.Option(
+        "follower_left",
+        "--follower",
+        help="Follower arm: follower_left or follower_right."
+    ),    
 ) -> None:
     """Attach (or remove) an OpenCV camera on the follower; `teleop` shows it automatically."""
     cfg = _load()
-    foll = _require(cfg, "follower")  # cameras live on the follower robot
+    # Validate follower name
+    if follower not in ("follower_left", "follower_right"):
+        raise typer.BadParameter(
+            "follower must be follower_left or follower_right"
+        )
+
+    foll = _require(cfg, follower)
     cams = foll.get("cameras", {})
     if remove:
         cams.pop(name, None)
@@ -350,8 +361,11 @@ def set_camera(
             cams[name]["fourcc"] = fourcc
     foll["cameras"] = cams
     _save(cfg)
-    typer.secho(f"follower cameras: {foll['cameras'] or '(none)'}", fg="green")
 
+    typer.secho(
+        f"{follower} cameras: {foll['cameras'] or '(none)'}",
+        fg="green"
+    )
 
 @app.command()
 def check(role: Role) -> None:
